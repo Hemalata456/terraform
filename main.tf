@@ -76,30 +76,123 @@ data "aws_ssm_parameter" "amazon_linux" {
   name = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64"
 }
 
-resource "aws_instance" "app" {
-  ami                         = data.aws_ssm_parameter.amazon_linux.value
+resource "aws_launch_template" "app" {
+  image_id                    = data.aws_ssm_parameter.amazon_linux.value
   instance_type               = "t3.micro"
   key_name                    = "win1-key"
-  subnet_id                   = aws_subnet.main.id
-  vpc_security_group_ids      = [aws_security_group.main.id]
-  associate_public_ip_address = true
+
 
   user_data = base64encode(<<-EOF
               #!/bin/bash
+              set -x
               dnf update -y
               dnf install -y nodejs npm
               cd /home/ec2-user
               cat > app.js << 'APPEOF'
               ${file("${path.module}/app.js")}
               APPEOF
-              npm install 
+              npm install
               nohup node app.js > app.log 2>&1 &
               EOF
   )
+  
+  vpc_security_group_ids      = [aws_security_group.main.id]
 
-  tags = { Name = "w1-instance" }
 }
 
-output "instance_public_ip" {
-  value = aws_instance.app.public_ip
+resource "aws_autoscaling_group" "app" {
+  name                  = "w2-asg"
+  vpc_zone_identifier   = [aws_subnet.main.id]
+  target_group_arns     = [aws_lb_target_group.app.arn]
+  health_check_type     = "ELB"
+  health_check_grace_period = 300
+
+  min_size         = 2
+  max_size         = 3
+  desired_capacity = 2
+
+  launch_template {
+    id      = aws_launch_template.app.id
+    version = "$Latest"
+  }
+
+  tag {
+    key                = "Name"
+    value              = "w2-instance"
+    propagate_at_launch = true
+  }
+}
+
+resource "aws_lb" "main"{
+  name               = "w2-alb"
+  internal           = false
+  load_balancer_type = "application"
+  security_groups    = [aws_security_group.alb.id]
+  subnets            = [ aws_subnet.main.id, aws_subnet.secondary.id]
+
+  tags = {
+    Name = "w2-alb"
+  }
+}
+
+resource "aws_lb_target_group" "app" {
+  name     = "w2-tg"
+  port     =  3000
+  protocol = "HTTP"
+  vpc_id   = aws_vpc.main.id
+  health_check {
+    healthy_threshold   = 2
+    unhealthy_threshold = 2
+    timeout             = 3
+    interval            = 30
+    path                = "/todos"
+    matcher             = "200"
+  }
+}
+
+resource "aws_lb_listener" "app" {
+  load_balancer_arn = aws_lb.main.arn
+  port              = 80 
+  protocol          = "HTTP"
+
+  default_action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.app.arn
+  }
+}
+
+resource "aws_security_group" "alb" {
+  name   = "w2-alb-sg"
+  vpc_id = aws_vpc.main.id
+
+  ingress {
+    from_port   = 80
+    to_port     = 80
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  tags = {
+    Name = "w2-alb-sg"
+  }
+}
+
+resource "aws_subnet" "secondary" {
+  vpc_id            = aws_vpc.main.id 
+  cidr_block        = "10.0.2.0/24"
+  availability_zone = "ap-south-1a"
+
+  tags = {
+    Name = "w2-subnet-2"
+  }
+}
+output "alb_dns_name" {
+  value = aws_lb.main.dns_name
 }
