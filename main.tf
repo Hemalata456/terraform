@@ -72,37 +72,9 @@ resource "aws_security_group" "main" {
   tags = { Name = "w1-sg" }
 }
 
-data "aws_ssm_parameter" "amazon_linux" {
-  name = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64"
-}
-
-resource "aws_launch_template" "app" {
-  image_id                    = data.aws_ssm_parameter.amazon_linux.value
-  instance_type               = "t3.micro"
-  key_name                    = "win1-key"
-
-
-  user_data = base64encode(<<-EOF
-              #!/bin/bash
-              set -x
-              dnf update -y
-              dnf install -y nodejs npm
-              cd /home/ec2-user
-              cat > app.js << 'APPEOF'
-              ${file("${path.module}/app.js")}
-              APPEOF
-              npm install
-              nohup node app.js > app.log 2>&1 &
-              EOF
-  )
-  
-  vpc_security_group_ids      = [aws_security_group.main.id]
-
-}
-
 resource "aws_autoscaling_group" "app" {
   name                  = "w2-asg"
-  vpc_zone_identifier   = [aws_subnet.main.id]
+  vpc_zone_identifier   = [aws_subnet.main.id, aws_subnet.secondary.id]
   target_group_arns     = [aws_lb_target_group.app.arn]
   health_check_type     = "ELB"
   health_check_grace_period = 300
@@ -188,11 +160,99 @@ resource "aws_subnet" "secondary" {
   vpc_id            = aws_vpc.main.id 
   cidr_block        = "10.0.2.0/24"
   availability_zone = "ap-south-1a"
+  map_public_ip_on_launch = true
 
   tags = {
-    Name = "w2-subnet-2"
+    Name = "w2-subnet"
   }
 }
+
+resource "aws_security_group" "rds" {
+  name   = "w3-rds-sg"
+  vpc_id = aws_vpc.main.id
+
+  ingress {
+    from_port       = 5432
+    to_port         = 5432
+    protocol        = "tcp"
+    security_groups = [aws_security_group.main.id]
+  }
+
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  tags = { Name = "w3-rds-sg" }
+}
+
+resource "aws_db_subnet_group" "main" {
+  name       = "w3-db-subnet"
+  subnet_ids = [aws_subnet.main.id, aws_subnet.secondary.id]
+
+  tags = { Name = "w3-db-subnet-group"}
+}
+
+resource "aws_db_instance" "main" {
+  allocated_storage       = 20
+  storage_type            = "gp2"
+  engine                  = "postgres"
+  engine_version          = "15.18"
+  instance_class          = "db.t3.micro"
+  db_name                 = "tododb"
+  username                = "postgres"
+  password                = "password123"
+  db_subnet_group_name    = aws_db_subnet_group.main.name 
+  vpc_security_group_ids  = [aws_security_group.rds.id]
+  skip_final_snapshot     = true
+  publicly_accessible     = false
+}
+
+data "aws_ssm_parameter" "amazon_linux" {
+  name = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64"
+}
+
+resource "aws_launch_template" "app" {
+  image_id                    = data.aws_ssm_parameter.amazon_linux.value
+  instance_type               = "t3.micro"
+  key_name                    = "win1-key"
+
+
+   user_data = base64encode(<<-EOF
+              #!/bin/bash
+              set -x
+              dnf update -y
+              dnf install -y nodejs npm
+              cd /home/ec2-user
+              cat > app.js << 'APPEOF'
+              ${file("${path.module}/app.js")}
+              APPEOF
+              npm install pg
+              export DB_HOST="${aws_db_instance.main.address}"
+              export DB_USER="postgres"
+              export DB_PASSWORD="password123"
+              export DB_NAME="tododb"
+              nohup node app.js > app.log 2>&1 &
+              EOF
+  )
+  
+  vpc_security_group_ids      = [aws_security_group.main.id]
+
+}
+
 output "alb_dns_name" {
   value = aws_lb.main.dns_name
+  description = "Load balancer DNS name"
+}
+
+output "rds_endpoint" {
+  value = aws_db_instance.main.endpoint
+   description = "RDS database endpoint"
+}
+
+output "db_name" {
+  value       = aws_db_instance.main.db_name
+  description = "Database name"
 }
